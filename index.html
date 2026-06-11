@@ -1,0 +1,999 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>A&S Bagel — Bensalem, PA · Order Pickup</title>
+<meta name="description" content="A&S Bagel in Bensalem, PA. Hot bagels daily, 6 AM to 2 PM. Order ahead for pickup.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<style>body { margin: 0; }</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+/* Simple in-memory order store so pickup-slot capacity works on a live site.
+   For real shared capacity across all customers, this would connect to a
+   small backend or database later. */
+if (!window.storage) {
+  const mem = {};
+  window.storage = {
+    async get(key) {
+      if (!(key in mem)) throw new Error("not found");
+      return { key, value: mem[key] };
+    },
+    async set(key, value) { mem[key] = value; return { key, value }; },
+  };
+}
+ 
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+ 
+/* ============================================================
+   A&S BAGEL — Bensalem, PA
+   Single-file ordering site: menu → cart → pickup checkout
+   Pickup slots have limited capacity; busy slots close and
+   only later times stay available. Payment form is a demo.
+   ============================================================ */
+ 
+const TAX_RATE = 0.06; // PA sales tax on prepared food
+const OPEN_HOUR = 6; // 6:00 AM
+const CLOSE_HOUR = 14; // 2:00 PM
+const SLOT_MINUTES = 15;
+const SLOT_CAPACITY = 4; // orders per 15-min window before it closes
+const LEAD_MINUTES = 25; // kitchen needs this much head start
+ 
+const BAGEL_FLAVORS = [
+  "Plain", "Everything", "Sesame", "Poppy", "Onion",
+  "Cinnamon Raisin", "Egg", "Asiago", "Whole Wheat",
+];
+ 
+const MENU = [
+  {
+    id: "bagels",
+    title: "Bagels",
+    blurb: "Kettle-boiled every morning. Hot trays out front, just like the window says.",
+    items: [
+      { id: "bagel-single", name: "Single Bagel", desc: "Any flavor, baked fresh today", price: 1.5, pickBagel: true },
+      { id: "bagel-half-dozen", name: "Half Dozen", desc: "Mix and match — tell us flavors at pickup", price: 8.0 },
+      { id: "bagel-dozen", name: "Baker's Dozen", desc: "13 bagels, mix and match at pickup", price: 15.0 },
+      { id: "bagel-butter", name: "Bagel with Butter", desc: "Toasted, real butter", price: 2.75, pickBagel: true },
+      { id: "bagel-cc", name: "Bagel with Cream Cheese", desc: "Plain, scallion, or veggie schmear", price: 3.75, pickBagel: true },
+      { id: "bagel-lox-spread", name: "Bagel with Lox Spread", desc: "House-whipped nova cream cheese", price: 6.5, pickBagel: true },
+    ],
+  },
+  {
+    id: "breakfast",
+    title: "Breakfast Sandwiches",
+    blurb: "On any bagel you like. Served all day until we close at 2.",
+    items: [
+      { id: "egg-cheese", name: "Egg & Cheese", desc: "Two eggs, American cheese", price: 5.25, pickBagel: true },
+      { id: "pork-roll", name: "Pork Roll, Egg & Cheese", desc: "The Pennsylvania classic", price: 6.75, pickBagel: true },
+      { id: "bacon-ec", name: "Bacon, Egg & Cheese", desc: "Crispy bacon, two eggs, American", price: 6.75, pickBagel: true },
+      { id: "sausage-ec", name: "Sausage, Egg & Cheese", desc: "Patty sausage, two eggs, American", price: 6.75, pickBagel: true },
+      { id: "western", name: "Western Omelet Bagel", desc: "Ham, peppers, onions, two eggs", price: 7.25, pickBagel: true },
+    ],
+  },
+  {
+    id: "lunch",
+    title: "Lunch",
+    blurb: "Salads made in-house every day. Sandwiches come with lettuce and tomato.",
+    items: [
+      { id: "nova", name: "Nova Lox Sandwich", desc: "Nova, cream cheese, tomato, onion, capers", price: 13.95, pickBagel: true },
+      { id: "turkey-club", name: "Turkey Club", desc: "Roast turkey, bacon, lettuce, tomato, mayo", price: 9.95, pickBagel: true },
+      { id: "chicken-salad", name: "Chicken Salad Sandwich", desc: "House-made, on your choice of bagel", price: 8.95, pickBagel: true },
+      { id: "tuna-salad", name: "Tuna Salad Sandwich", desc: "Albacore tuna, made fresh daily", price: 8.95, pickBagel: true },
+      { id: "blt", name: "BLT", desc: "Bacon, lettuce, tomato, mayo", price: 7.95, pickBagel: true },
+    ],
+  },
+  {
+    id: "drinks",
+    title: "Coffee & Sides",
+    blurb: "The pot's always fresh before the morning rush.",
+    items: [
+      { id: "coffee", name: "Hot Coffee", desc: "16 oz, cream and sugar on request", price: 2.25 },
+      { id: "iced-coffee", name: "Iced Coffee", desc: "24 oz, brewed double-strength", price: 3.25 },
+      { id: "oj", name: "Orange Juice", desc: "Bottled, 12 oz", price: 2.95 },
+      { id: "water", name: "Bottled Water", desc: "16.9 oz", price: 1.75 },
+      { id: "hashbrowns", name: "Hash Browns", desc: "Two golden patties", price: 2.5 },
+    ],
+  },
+];
+ 
+const money = (n) => `$${n.toFixed(2)}`;
+ 
+/* ---------- pickup slot helpers ---------- */
+function getSlotPlan() {
+  const now = new Date();
+  const mkSlots = (date, fromMinutes) => {
+    const slots = [];
+    const start = Math.max(fromMinutes, OPEN_HOUR * 60);
+    const end = CLOSE_HOUR * 60;
+    let m = Math.ceil(start / SLOT_MINUTES) * SLOT_MINUTES;
+    for (; m < end; m += SLOT_MINUTES) {
+      const h = Math.floor(m / 60);
+      const min = m % 60;
+      const h12 = ((h + 11) % 12) + 1;
+      slots.push({
+        key: `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`,
+        label: `${h12}:${String(min).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`,
+      });
+    }
+    return slots;
+  };
+  const nowMin = now.getHours() * 60 + now.getMinutes() + LEAD_MINUTES;
+  let slots = mkSlots(now, nowMin);
+  let dayLabel = "Today";
+  let date = now;
+  if (slots.length === 0) {
+    const tmrw = new Date(now);
+    tmrw.setDate(now.getDate() + 1);
+    slots = mkSlots(tmrw, 0);
+    dayLabel = "Tomorrow";
+    date = tmrw;
+  }
+  const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  return { slots, dayLabel, dateKey };
+}
+ 
+async function loadSlotCounts(dateKey) {
+  try {
+    const res = await window.storage.get(`aas-slot-counts:${dateKey}`, true);
+    return res ? JSON.parse(res.value) : {};
+  } catch {
+    return {};
+  }
+}
+ 
+async function saveOrderToSlot(dateKey, slotKey, counts) {
+  const next = { ...counts, [slotKey]: (counts[slotKey] || 0) + 1 };
+  try {
+    await window.storage.set(`aas-slot-counts:${dateKey}`, JSON.stringify(next), true);
+  } catch {
+    /* storage unavailable — order still confirms locally */
+  }
+  return next;
+}
+ 
+/* ---------- scroll-reveal hook ---------- */
+function useReveal() {
+  const ref = useRef(null);
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setShown(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      ([e]) => e.isIntersecting && (setShown(true), obs.disconnect()),
+      { threshold: 0.12 }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+  return [ref, shown];
+}
+ 
+function Reveal({ children, delay = 0, className = "" }) {
+  const [ref, shown] = useReveal();
+  return (
+    <div
+      ref={ref}
+      className={`reveal ${shown ? "reveal-in" : ""} ${className}`}
+      style={{ transitionDelay: `${delay}ms` }}
+    >
+      {children}
+    </div>
+  );
+}
+ 
+/* ---------- main app ---------- */
+function App() {
+  const [phase, setPhase] = useState("shop"); // shop | checkout | confirm
+  const [cart, setCart] = useState([]); // {id, name, price, qty, bagel}
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [bagelPick, setBagelPick] = useState({}); // itemId -> flavor
+  const [justAdded, setJustAdded] = useState(null);
+ 
+  // checkout state
+  const [slotPlan, setSlotPlan] = useState(null);
+  const [slotCounts, setSlotCounts] = useState({});
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [chosenSlot, setChosenSlot] = useState(null);
+  const [form, setForm] = useState({ name: "", phone: "", card: "", exp: "", cvc: "" });
+  const [errors, setErrors] = useState({});
+  const [placing, setPlacing] = useState(false);
+  const [receipt, setReceipt] = useState(null);
+ 
+  const cartCount = cart.reduce((s, i) => s + i.qty, 0);
+  const subtotal = cart.reduce((s, i) => s + i.price * i.qty, 0);
+  const tax = subtotal * TAX_RATE;
+  const total = subtotal + tax;
+ 
+  const addToCart = (item) => {
+    const bagel = item.pickBagel ? bagelPick[item.id] || "Plain" : null;
+    const lineKey = item.id + (bagel ? `::${bagel}` : "");
+    setCart((c) => {
+      const found = c.find((l) => l.lineKey === lineKey);
+      if (found) return c.map((l) => (l.lineKey === lineKey ? { ...l, qty: l.qty + 1 } : l));
+      return [...c, { lineKey, id: item.id, name: item.name, price: item.price, qty: 1, bagel }];
+    });
+    setJustAdded(item.id);
+    setTimeout(() => setJustAdded(null), 900);
+  };
+ 
+  const changeQty = (lineKey, d) =>
+    setCart((c) =>
+      c.map((l) => (l.lineKey === lineKey ? { ...l, qty: l.qty + d } : l)).filter((l) => l.qty > 0)
+    );
+ 
+  const goCheckout = useCallback(async () => {
+    setDrawerOpen(false);
+    setPhase("checkout");
+    setSlotsLoading(true);
+    const plan = getSlotPlan();
+    setSlotPlan(plan);
+    const counts = await loadSlotCounts(plan.dateKey);
+    setSlotCounts(counts);
+    setSlotsLoading(false);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }, []);
+ 
+  const openSlots = useMemo(() => {
+    if (!slotPlan) return [];
+    return slotPlan.slots.map((s) => ({ ...s, full: (slotCounts[s.key] || 0) >= SLOT_CAPACITY }));
+  }, [slotPlan, slotCounts]);
+ 
+  const firstOpenIdx = openSlots.findIndex((s) => !s.full);
+  const someEarlierFull = firstOpenIdx > 0;
+  const allFull = openSlots.length > 0 && firstOpenIdx === -1;
+ 
+  const validate = () => {
+    const e = {};
+    if (!form.name.trim()) e.name = "Add the name we should call out";
+    if (!/^[\d\s\-().+]{7,}$/.test(form.phone)) e.phone = "Enter a phone number we can reach";
+    if (!chosenSlot) e.slot = "Pick a pickup time";
+    if (form.card.replace(/\D/g, "").length < 15) e.card = "Card number looks too short";
+    if (!/^\d{2}\s*\/\s*\d{2}$/.test(form.exp)) e.exp = "Use MM/YY";
+    if (!/^\d{3,4}$/.test(form.cvc)) e.cvc = "3–4 digits";
+    setErrors(e);
+    return Object.keys(e).length === 0;
+  };
+ 
+  const placeOrder = async () => {
+    if (!validate()) return;
+    setPlacing(true);
+    // re-check the slot so two people can't grab the last spot at once
+    const fresh = await loadSlotCounts(slotPlan.dateKey);
+    if ((fresh[chosenSlot] || 0) >= SLOT_CAPACITY) {
+      setSlotCounts(fresh);
+      setChosenSlot(null);
+      setErrors({ slot: "That time just filled up — pick a later one" });
+      setPlacing(false);
+      return;
+    }
+    const next = await saveOrderToSlot(slotPlan.dateKey, chosenSlot, fresh);
+    setSlotCounts(next);
+    const slotLabel = openSlots.find((s) => s.key === chosenSlot)?.label;
+    await new Promise((r) => setTimeout(r, 900)); // payment processing beat
+    setReceipt({
+      number: String(Math.floor(1000 + Math.random() * 9000)),
+      name: form.name.trim(),
+      slotLabel,
+      dayLabel: slotPlan.dayLabel,
+      items: cart,
+      subtotal, tax, total,
+    });
+    setCart([]);
+    setPlacing(false);
+    setPhase("confirm");
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+ 
+  const startOver = () => {
+    setPhase("shop");
+    setChosenSlot(null);
+    setForm({ name: "", phone: "", card: "", exp: "", cvc: "" });
+    setErrors({});
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+ 
+  return (
+    <div className="site">
+      <Style />
+      <div className="roofline" aria-hidden="true" />
+ 
+      <header className="topbar">
+        <button className="wordmark" onClick={startOver} aria-label="A&S Bagel home">
+          A<span className="amp">&</span>S&nbsp;BAGEL
+        </button>
+        {phase === "shop" && (
+          <nav className="topnav">
+            {MENU.map((c) => (
+              <a key={c.id} href={`#${c.id}`}>{c.title}</a>
+            ))}
+          </nav>
+        )}
+        <button className="cart-btn" onClick={() => setDrawerOpen(true)} aria-label={`Open cart, ${cartCount} items`}>
+          Cart
+          <span className={`cart-badge ${cartCount ? "live" : ""}`}>{cartCount}</span>
+        </button>
+      </header>
+ 
+      {phase === "shop" && (
+        <main className="page-in" key="shop">
+          {/* HERO — the storefront sign */}
+          <section className="hero">
+            <p className="hero-eyebrow">Street Rd · Bensalem, PA</p>
+            <h1 className="hero-sign" aria-label="A and S Bagel">
+              {"A&S BAGEL".split("").map((ch, i) => (
+                <span key={i} className="sign-letter" style={{ animationDelay: `${i * 55}ms` }}>
+                  {ch === " " ? "\u00A0" : ch}
+                </span>
+              ))}
+            </h1>
+            <p className="hero-sub">
+              Hot bagels out of the kettle every morning, six days a week.
+              Order ahead, skip the line, and we'll have it bagged with your name on it.
+            </p>
+            <div className="hero-cta">
+              <a className="btn btn-primary" href="#bagels">Order pickup</a>
+              <span className="hours-chip">Open daily · 6 AM – 2 PM</span>
+            </div>
+            <p className="neon" aria-hidden="true">HOT BAGELS</p>
+          </section>
+ 
+          {/* MENU */}
+          {MENU.map((cat, ci) => (
+            <section className="menu-section" id={cat.id} key={cat.id}>
+              <Reveal>
+                <div className="section-head">
+                  <h2>{cat.title}</h2>
+                  <p>{cat.blurb}</p>
+                </div>
+              </Reveal>
+              <div className="menu-grid">
+                {cat.items.map((item, i) => (
+                  <Reveal key={item.id} delay={Math.min(i * 60, 240)}>
+                    <article className="card">
+                      <div className="card-row">
+                        <h3>{item.name}</h3>
+                        <span className="dots" aria-hidden="true" />
+                        <span className="price">{money(item.price)}</span>
+                      </div>
+                      <p className="desc">{item.desc}</p>
+                      <div className="card-actions">
+                        {item.pickBagel && (
+                          <select
+                            className="flavor"
+                            aria-label={`Bagel flavor for ${item.name}`}
+                            value={bagelPick[item.id] || "Plain"}
+                            onChange={(e) => setBagelPick((b) => ({ ...b, [item.id]: e.target.value }))}
+                          >
+                            {BAGEL_FLAVORS.map((f) => (
+                              <option key={f}>{f}</option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          className={`btn btn-add ${justAdded === item.id ? "added" : ""}`}
+                          onClick={() => addToCart(item)}
+                        >
+                          {justAdded === item.id ? "Added ✓" : "Add to cart"}
+                        </button>
+                      </div>
+                    </article>
+                  </Reveal>
+                ))}
+              </div>
+            </section>
+          ))}
+ 
+          {/* VISIT */}
+          <section className="visit">
+            <Reveal>
+              <h2>Find us</h2>
+              <p>
+                We're in the Street Road shopping center in Bensalem — look for the red letters
+                next to the orthopedics office. Pickup orders are waiting on the rack by the register.
+              </p>
+              <p className="visit-line">Bensalem, PA 19020 · Pickup only · Pay when you order</p>
+            </Reveal>
+          </section>
+ 
+          <footer className="footer">
+            <span>A&S Bagel · Bensalem, PA</span>
+            <span>Open daily 6 AM – 2 PM</span>
+          </footer>
+        </main>
+      )}
+ 
+      {phase === "checkout" && (
+        <main className="page-in checkout" key="checkout">
+          <button className="back-link" onClick={() => setPhase("shop")}>← Back to menu</button>
+          <h1 className="page-title">Checkout</h1>
+          <p className="page-sub">Pickup only · prepaid · ready when you walk in</p>
+ 
+          {cart.length === 0 ? (
+            <div className="empty-box">
+              <p>Your cart is empty.</p>
+              <button className="btn btn-primary" onClick={() => setPhase("shop")}>Browse the menu</button>
+            </div>
+          ) : (
+            <div className="checkout-grid">
+              <div className="checkout-main">
+                {/* PICKUP TIME */}
+                <section className="panel">
+                  <h2>1 · Pickup time <span className="day-tag">{slotPlan?.dayLabel}</span></h2>
+                  {slotsLoading ? (
+                    <p className="muted">Checking what times are open…</p>
+                  ) : allFull ? (
+                    <p className="slot-note warn">
+                      We're fully booked for the rest of the day. Please check back tomorrow morning — slots open at 6 AM.
+                    </p>
+                  ) : (
+                    <>
+                      {someEarlierFull && (
+                        <p className="slot-note">
+                          We're busy right now — the earliest times are taken, so only later pickup times are open.
+                        </p>
+                      )}
+                      <div className="slot-grid" role="radiogroup" aria-label="Pickup time">
+                        {openSlots.map((s) => (
+                          <button
+                            key={s.key}
+                            role="radio"
+                            aria-checked={chosenSlot === s.key}
+                            disabled={s.full}
+                            className={`slot ${chosenSlot === s.key ? "picked" : ""} ${s.full ? "full" : ""}`}
+                            onClick={() => { setChosenSlot(s.key); setErrors((e) => ({ ...e, slot: null })); }}
+                          >
+                            {s.label}
+                            {s.full && <span className="full-tag">Full</span>}
+                          </button>
+                        ))}
+                      </div>
+                      {errors.slot && <p className="err">{errors.slot}</p>}
+                    </>
+                  )}
+                </section>
+ 
+                {/* CONTACT */}
+                <section className="panel">
+                  <h2>2 · Who's picking up</h2>
+                  <div className="field-row">
+                    <label className="field">
+                      <span>Name for the order</span>
+                      <input
+                        value={form.name}
+                        onChange={(e) => setForm({ ...form, name: e.target.value })}
+                        placeholder="e.g. Maria"
+                        autoComplete="name"
+                      />
+                      {errors.name && <em className="err">{errors.name}</em>}
+                    </label>
+                    <label className="field">
+                      <span>Phone</span>
+                      <input
+                        value={form.phone}
+                        onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                        placeholder="(215) 555-0123"
+                        inputMode="tel"
+                        autoComplete="tel"
+                      />
+                      {errors.phone && <em className="err">{errors.phone}</em>}
+                    </label>
+                  </div>
+                </section>
+ 
+                {/* PAYMENT */}
+                <section className="panel">
+                  <h2>3 · Pay now</h2>
+                  <p className="muted demo-note">Demo checkout — no real card is charged.</p>
+                  <label className="field">
+                    <span>Card number</span>
+                    <input
+                      value={form.card}
+                      onChange={(e) => setForm({ ...form, card: e.target.value })}
+                      placeholder="4242 4242 4242 4242"
+                      inputMode="numeric"
+                      autoComplete="cc-number"
+                    />
+                    {errors.card && <em className="err">{errors.card}</em>}
+                  </label>
+                  <div className="field-row">
+                    <label className="field">
+                      <span>Expires</span>
+                      <input
+                        value={form.exp}
+                        onChange={(e) => setForm({ ...form, exp: e.target.value })}
+                        placeholder="MM/YY"
+                        inputMode="numeric"
+                        autoComplete="cc-exp"
+                      />
+                      {errors.exp && <em className="err">{errors.exp}</em>}
+                    </label>
+                    <label className="field">
+                      <span>CVC</span>
+                      <input
+                        value={form.cvc}
+                        onChange={(e) => setForm({ ...form, cvc: e.target.value })}
+                        placeholder="123"
+                        inputMode="numeric"
+                        autoComplete="cc-csc"
+                      />
+                      {errors.cvc && <em className="err">{errors.cvc}</em>}
+                    </label>
+                  </div>
+                </section>
+              </div>
+ 
+              {/* ORDER SUMMARY */}
+              <aside className="panel summary">
+                <h2>Your order</h2>
+                <ul className="summary-list">
+                  {cart.map((l) => (
+                    <li key={l.lineKey}>
+                      <span>
+                        {l.qty} × {l.name}
+                        {l.bagel && <em className="on-bagel"> on {l.bagel}</em>}
+                      </span>
+                      <span>{money(l.price * l.qty)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="totals">
+                  <div><span>Subtotal</span><span>{money(subtotal)}</span></div>
+                  <div><span>PA sales tax</span><span>{money(tax)}</span></div>
+                  <div className="grand"><span>Total</span><span>{money(total)}</span></div>
+                </div>
+                <button
+                  className="btn btn-primary btn-wide"
+                  onClick={placeOrder}
+                  disabled={placing || allFull}
+                >
+                  {placing ? "Placing your order…" : `Pay ${money(total)} & place order`}
+                </button>
+                <button className="link-btn" onClick={() => { setPhase("shop"); setDrawerOpen(true); }}>
+                  Edit cart
+                </button>
+              </aside>
+            </div>
+          )}
+        </main>
+      )}
+ 
+      {phase === "confirm" && receipt && (
+        <main className="page-in confirm" key="confirm">
+          <div className="ticket">
+            <div className="ticket-top">
+              <span className="ticket-brand">A&S BAGEL</span>
+              <span className="ticket-sub">Bensalem, PA · Pickup order</span>
+            </div>
+            <div className="ticket-number">
+              <span>Order</span>
+              <strong>#{receipt.number}</strong>
+            </div>
+            <p className="ticket-when">
+              Ready <strong>{receipt.dayLabel.toLowerCase()} at {receipt.slotLabel}</strong> for <strong>{receipt.name}</strong>
+            </p>
+            <ul className="ticket-items">
+              {receipt.items.map((l) => (
+                <li key={l.lineKey}>
+                  <span>{l.qty} × {l.name}{l.bagel ? ` (${l.bagel})` : ""}</span>
+                  <span>{money(l.price * l.qty)}</span>
+                </li>
+              ))}
+            </ul>
+            <div className="ticket-totals">
+              <div><span>Subtotal</span><span>{money(receipt.subtotal)}</span></div>
+              <div><span>Tax</span><span>{money(receipt.tax)}</span></div>
+              <div className="grand"><span>Paid</span><span>{money(receipt.total)}</span></div>
+            </div>
+            <p className="ticket-foot">
+              Give your name or order number at the register — your bag will be on the pickup rack. Thanks!
+            </p>
+          </div>
+          <button className="btn btn-primary" onClick={startOver}>Start a new order</button>
+        </main>
+      )}
+ 
+      {/* CART DRAWER */}
+      <div
+        className={`scrim ${drawerOpen ? "show" : ""}`}
+        onClick={() => setDrawerOpen(false)}
+        aria-hidden="true"
+      />
+      <aside className={`drawer ${drawerOpen ? "open" : ""}`} aria-label="Cart" aria-hidden={!drawerOpen}>
+        <div className="drawer-head">
+          <h2>Your cart</h2>
+          <button className="x" onClick={() => setDrawerOpen(false)} aria-label="Close cart">✕</button>
+        </div>
+        {cart.length === 0 ? (
+          <p className="drawer-empty">Nothing in here yet — grab a bagel from the menu.</p>
+        ) : (
+          <>
+            <ul className="drawer-list">
+              {cart.map((l) => (
+                <li key={l.lineKey}>
+                  <div className="line-info">
+                    <strong>{l.name}</strong>
+                    {l.bagel && <span className="on-bagel">on {l.bagel}</span>}
+                    <span className="line-price">{money(l.price * l.qty)}</span>
+                  </div>
+                  <div className="qty">
+                    <button onClick={() => changeQty(l.lineKey, -1)} aria-label={`Remove one ${l.name}`}>−</button>
+                    <span>{l.qty}</span>
+                    <button onClick={() => changeQty(l.lineKey, 1)} aria-label={`Add one ${l.name}`}>+</button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+            <div className="drawer-foot">
+              <div className="totals">
+                <div><span>Subtotal</span><span>{money(subtotal)}</span></div>
+                <div><span>PA sales tax</span><span>{money(tax)}</span></div>
+                <div className="grand"><span>Total</span><span>{money(total)}</span></div>
+              </div>
+              <button className="btn btn-primary btn-wide" onClick={goCheckout}>
+                Check out · {money(total)}
+              </button>
+            </div>
+          </>
+        )}
+      </aside>
+    </div>
+  );
+}
+ 
+/* ---------- styles ---------- */
+function Style() {
+  return (
+    <style>{`
+      @import url('https://fonts.googleapis.com/css2?family=Alfa+Slab+One&family=Public+Sans:ital,wght@0,400;0,600;0,700;1,400&display=swap');
+ 
+      :root {
+        --red: #E25C5C;        /* the sign */
+        --red-deep: #C84A4A;
+        --red-soft: #FBEAEA;
+        --cream: #FAF5EC;      /* the stucco */
+        --tan: #EDE4D3;
+        --ink: #2C2420;
+        --green: #3E6B58;      /* the roof */
+        --white: #FFFFFF;
+        --shadow: 0 10px 30px rgba(44, 36, 32, .10);
+      }
+      * { box-sizing: border-box; }
+      html { scroll-behavior: smooth; }
+      .site {
+        font-family: 'Public Sans', system-ui, sans-serif;
+        background: var(--cream);
+        color: var(--ink);
+        min-height: 100vh;
+        line-height: 1.55;
+      }
+      h1,h2,h3 { line-height: 1.15; margin: 0; }
+ 
+      /* green standing-seam roof stripe */
+      .roofline {
+        height: 14px;
+        background: repeating-linear-gradient(90deg,
+          var(--green) 0 26px, #346050 26px 28px);
+      }
+ 
+      /* top bar */
+      .topbar {
+        position: sticky; top: 0; z-index: 40;
+        display: flex; align-items: center; gap: 20px;
+        padding: 12px clamp(16px, 4vw, 40px);
+        background: rgba(250, 245, 236, .92);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--tan);
+      }
+      .wordmark {
+        font-family: 'Alfa Slab One', serif;
+        font-size: 20px; color: var(--red);
+        background: none; border: none; cursor: pointer; padding: 0;
+        letter-spacing: .5px;
+      }
+      .wordmark .amp { color: var(--green); }
+      .topnav { display: flex; gap: 18px; margin-left: auto; }
+      .topnav a {
+        color: var(--ink); text-decoration: none; font-weight: 600; font-size: 14px;
+        border-bottom: 2px solid transparent; padding-bottom: 2px;
+      }
+      .topnav a:hover { border-color: var(--red); }
+      .cart-btn {
+        margin-left: auto;
+        display: flex; align-items: center; gap: 8px;
+        font: 600 14px 'Public Sans', sans-serif;
+        background: var(--white); color: var(--ink);
+        border: 2px solid var(--ink); border-radius: 999px;
+        padding: 8px 16px; cursor: pointer;
+        transition: transform .15s ease, background .15s ease;
+      }
+      nav.topnav + .cart-btn { margin-left: 0; }
+      .cart-btn:hover { transform: translateY(-1px); }
+      .cart-badge {
+        background: var(--tan); color: var(--ink);
+        min-width: 22px; height: 22px; border-radius: 999px;
+        display: grid; place-items: center; font-size: 12px;
+        transition: background .2s, color .2s, transform .2s;
+      }
+      .cart-badge.live { background: var(--red); color: #fff; }
+ 
+      /* hero */
+      .hero {
+        text-align: center;
+        padding: clamp(56px, 9vw, 110px) 20px clamp(48px, 7vw, 90px);
+        background:
+          radial-gradient(1100px 420px at 50% -120px, var(--red-soft), transparent 70%),
+          var(--cream);
+        overflow: hidden;
+      }
+      .hero-eyebrow {
+        font-size: 13px; font-weight: 700; letter-spacing: .18em;
+        text-transform: uppercase; color: var(--green); margin: 0 0 14px;
+      }
+      .hero-sign {
+        font-family: 'Alfa Slab One', serif;
+        font-size: clamp(44px, 11vw, 116px);
+        color: var(--red);
+        text-shadow: 0 3px 0 var(--red-deep), 0 10px 24px rgba(200, 74, 74, .25);
+        letter-spacing: .02em;
+        margin: 0 0 18px;
+      }
+      .sign-letter {
+        display: inline-block;
+        animation: drop .55s cubic-bezier(.2, .9, .3, 1.2) both;
+      }
+      @keyframes drop {
+        from { opacity: 0; transform: translateY(-26px); }
+        to   { opacity: 1; transform: translateY(0); }
+      }
+      .hero-sub { max-width: 520px; margin: 0 auto 26px; font-size: 17px; }
+      .hero-cta { display: flex; gap: 14px; justify-content: center; align-items: center; flex-wrap: wrap; }
+      .hours-chip {
+        font-size: 13px; font-weight: 600;
+        background: var(--white); border: 1px solid var(--tan);
+        padding: 9px 14px; border-radius: 999px;
+      }
+      .neon {
+        margin: 44px auto 0; width: max-content;
+        font: 700 13px 'Public Sans', sans-serif; letter-spacing: .35em;
+        color: var(--red);
+        border: 2px solid var(--red); border-radius: 10px;
+        padding: 8px 16px 8px 20px;
+        box-shadow: 0 0 14px rgba(226, 92, 92, .45), inset 0 0 10px rgba(226, 92, 92, .2);
+        animation: flicker 3.5s infinite;
+      }
+      @keyframes flicker {
+        0%, 92%, 96%, 100% { opacity: 1; }
+        94% { opacity: .55; }
+      }
+ 
+      /* buttons */
+      .btn {
+        font: 700 15px 'Public Sans', sans-serif;
+        border: none; border-radius: 999px; cursor: pointer;
+        padding: 13px 26px; text-decoration: none; display: inline-block;
+        transition: transform .15s ease, background .15s ease, box-shadow .15s ease;
+      }
+      .btn-primary {
+        background: var(--red); color: #fff;
+        box-shadow: 0 4px 0 var(--red-deep);
+      }
+      .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 6px 0 var(--red-deep); }
+      .btn-primary:active { transform: translateY(1px); box-shadow: 0 2px 0 var(--red-deep); }
+      .btn-primary:disabled { opacity: .55; cursor: default; transform: none; }
+      .btn-wide { width: 100%; text-align: center; }
+      .btn-add {
+        background: var(--white); color: var(--red);
+        border: 2px solid var(--red); padding: 9px 18px; font-size: 14px;
+      }
+      .btn-add:hover { background: var(--red-soft); }
+      .btn-add.added { background: var(--green); border-color: var(--green); color: #fff; }
+ 
+      /* menu sections */
+      .menu-section { padding: clamp(40px, 6vw, 72px) clamp(16px, 5vw, 56px); }
+      .menu-section:nth-of-type(even) { background: #fffdf8; }
+      .section-head { max-width: 980px; margin: 0 auto 28px; }
+      .section-head h2 {
+        font-family: 'Alfa Slab One', serif;
+        font-size: clamp(26px, 4vw, 38px);
+        color: var(--ink);
+      }
+      .section-head h2::after {
+        content: ""; display: block; width: 64px; height: 5px;
+        background: var(--red); border-radius: 99px; margin-top: 10px;
+      }
+      .section-head p { margin: 12px 0 0; max-width: 560px; color: #5d534c; }
+      .menu-grid {
+        max-width: 980px; margin: 0 auto;
+        display: grid; gap: 16px;
+        grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      }
+      .card {
+        background: var(--white); border: 1px solid var(--tan);
+        border-radius: 16px; padding: 18px 18px 16px;
+        box-shadow: var(--shadow);
+        display: flex; flex-direction: column; gap: 8px; height: 100%;
+        transition: transform .18s ease, box-shadow .18s ease;
+      }
+      .card:hover { transform: translateY(-3px); box-shadow: 0 16px 36px rgba(44,36,32,.13); }
+      .card-row { display: flex; align-items: baseline; gap: 8px; }
+      .card h3 { font-size: 17px; font-weight: 700; }
+      .dots { flex: 1; border-bottom: 2px dotted #cfc4b1; transform: translateY(-4px); }
+      .price { font-weight: 700; color: var(--red-deep); white-space: nowrap; }
+      .desc { margin: 0; font-size: 14px; color: #6a5f57; flex: 1; }
+      .card-actions { display: flex; gap: 10px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
+      .flavor {
+        font: 600 13px 'Public Sans', sans-serif; color: var(--ink);
+        border: 1px solid var(--tan); border-radius: 10px;
+        padding: 8px 10px; background: var(--cream);
+      }
+ 
+      /* reveal transitions */
+      .reveal { opacity: 0; transform: translateY(26px); transition: opacity .6s ease, transform .6s ease; }
+      .reveal-in { opacity: 1; transform: none; }
+      @media (prefers-reduced-motion: reduce) {
+        .reveal { opacity: 1; transform: none; transition: none; }
+        .sign-letter, .neon { animation: none; }
+        html { scroll-behavior: auto; }
+      }
+ 
+      /* page transitions between shop / checkout / confirmation */
+      .page-in { animation: pageIn .45s ease both; }
+      @keyframes pageIn {
+        from { opacity: 0; transform: translateY(14px); }
+        to   { opacity: 1; transform: none; }
+      }
+ 
+      /* visit + footer */
+      .visit { text-align: center; padding: 64px 20px; background: var(--red-soft); }
+      .visit h2 { font-family: 'Alfa Slab One', serif; font-size: 30px; margin-bottom: 12px; }
+      .visit p { max-width: 540px; margin: 0 auto 10px; }
+      .visit-line { font-weight: 700; color: var(--red-deep); }
+      .footer {
+        display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+        padding: 22px clamp(16px, 5vw, 56px);
+        background: var(--ink); color: #d9cfc4; font-size: 13px;
+      }
+ 
+      /* checkout */
+      .checkout, .confirm { max-width: 1020px; margin: 0 auto; padding: 28px clamp(16px, 4vw, 40px) 80px; }
+      .back-link { background: none; border: none; color: var(--red-deep); font: 600 14px 'Public Sans'; cursor: pointer; padding: 0; margin-bottom: 14px; }
+      .page-title { font-family: 'Alfa Slab One', serif; font-size: clamp(30px, 5vw, 44px); }
+      .page-sub { color: #6a5f57; margin: 6px 0 26px; }
+      .checkout-grid { display: grid; grid-template-columns: 1.6fr 1fr; gap: 20px; align-items: start; }
+      @media (max-width: 820px) { .checkout-grid { grid-template-columns: 1fr; } }
+      .checkout-main { display: flex; flex-direction: column; gap: 20px; }
+      .panel {
+        background: var(--white); border: 1px solid var(--tan);
+        border-radius: 16px; padding: 22px; box-shadow: var(--shadow);
+      }
+      .panel h2 { font-size: 18px; margin-bottom: 14px; }
+      .day-tag {
+        font-size: 12px; font-weight: 700; color: var(--green);
+        background: #e7f0ec; border-radius: 999px; padding: 3px 10px;
+        vertical-align: middle; margin-left: 8px;
+      }
+      .slot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
+      .slot {
+        font: 600 13px 'Public Sans', sans-serif; color: var(--ink);
+        background: var(--cream); border: 2px solid var(--tan);
+        border-radius: 10px; padding: 9px 6px; cursor: pointer;
+        transition: border-color .15s, background .15s, transform .15s;
+        position: relative;
+      }
+      .slot:hover:not(:disabled) { border-color: var(--red); transform: translateY(-1px); }
+      .slot.picked { background: var(--red); border-color: var(--red-deep); color: #fff; }
+      .slot.full { opacity: .45; cursor: not-allowed; text-decoration: line-through; }
+      .full-tag { display: block; font-size: 10px; text-decoration: none; font-weight: 700; color: var(--red-deep); }
+      .slot.picked .full-tag { color: #fff; }
+      .slot-note {
+        font-size: 14px; background: var(--red-soft); border-left: 4px solid var(--red);
+        padding: 10px 12px; border-radius: 8px; margin: 0 0 14px;
+      }
+      .slot-note.warn { background: #fdeede; border-color: #d98a3d; }
+      .field { display: flex; flex-direction: column; gap: 6px; flex: 1; margin-bottom: 14px; }
+      .field span { font-size: 13px; font-weight: 700; }
+      .field input {
+        font: 400 15px 'Public Sans', sans-serif;
+        border: 2px solid var(--tan); border-radius: 10px;
+        padding: 11px 12px; background: var(--cream); color: var(--ink);
+      }
+      .field input:focus { outline: none; border-color: var(--red); background: #fff; }
+      .field-row { display: flex; gap: 14px; flex-wrap: wrap; }
+      .err { color: var(--red-deep); font-size: 13px; font-style: normal; font-weight: 600; margin: 4px 0 0; }
+      .muted { color: #6a5f57; font-size: 14px; }
+      .demo-note { margin: -6px 0 14px; }
+ 
+      .summary { position: sticky; top: 78px; }
+      .summary-list { list-style: none; margin: 0 0 14px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+      .summary-list li { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; }
+      .on-bagel { color: #6a5f57; font-style: normal; font-size: 13px; }
+      .totals { border-top: 2px dashed var(--tan); padding-top: 12px; margin-bottom: 14px; font-size: 14px; }
+      .totals > div { display: flex; justify-content: space-between; margin-bottom: 6px; }
+      .totals .grand { font-weight: 700; font-size: 17px; color: var(--ink); }
+      .link-btn { background: none; border: none; color: var(--red-deep); font: 600 14px 'Public Sans'; cursor: pointer; width: 100%; margin-top: 10px; }
+      .empty-box { text-align: center; padding: 60px 0; display: flex; flex-direction: column; gap: 16px; align-items: center; }
+ 
+      /* confirmation ticket */
+      .confirm { text-align: center; }
+      .ticket {
+        max-width: 440px; margin: 10px auto 24px; text-align: left;
+        background: var(--white); border-radius: 4px;
+        padding: 26px 26px 30px;
+        box-shadow: var(--shadow);
+        position: relative;
+        -webkit-mask: radial-gradient(circle at 10px 100%, transparent 7px, #000 7.5px) -10px 0 / 20px 100%;
+                mask: radial-gradient(circle at 10px 100%, transparent 7px, #000 7.5px) -10px 0 / 20px 100%;
+        animation: pageIn .5s ease both;
+      }
+      .ticket-top { text-align: center; border-bottom: 2px dashed var(--tan); padding-bottom: 14px; margin-bottom: 14px; }
+      .ticket-brand { font-family: 'Alfa Slab One', serif; color: var(--red); font-size: 22px; display: block; }
+      .ticket-sub { font-size: 12px; color: #6a5f57; letter-spacing: .08em; text-transform: uppercase; }
+      .ticket-number { display: flex; justify-content: space-between; align-items: baseline; font-size: 14px; }
+      .ticket-number strong { font-family: 'Alfa Slab One', serif; font-size: 30px; color: var(--ink); }
+      .ticket-when { margin: 6px 0 16px; font-size: 15px; }
+      .ticket-items { list-style: none; padding: 14px 0; margin: 0 0 4px; border-top: 2px dashed var(--tan); display: flex; flex-direction: column; gap: 7px; font-size: 14px; }
+      .ticket-items li { display: flex; justify-content: space-between; gap: 12px; }
+      .ticket-totals { border-top: 2px dashed var(--tan); padding-top: 12px; font-size: 14px; }
+      .ticket-totals > div { display: flex; justify-content: space-between; margin-bottom: 5px; }
+      .ticket-totals .grand { font-weight: 700; font-size: 16px; }
+      .ticket-foot { font-size: 13px; color: #6a5f57; margin: 14px 0 0; }
+ 
+      /* drawer */
+      .scrim {
+        position: fixed; inset: 0; background: rgba(44, 36, 32, .45);
+        opacity: 0; pointer-events: none; transition: opacity .3s ease; z-index: 50;
+      }
+      .scrim.show { opacity: 1; pointer-events: auto; }
+      .drawer {
+        position: fixed; top: 0; right: 0; bottom: 0; z-index: 60;
+        width: min(400px, 100%);
+        background: var(--cream);
+        box-shadow: -16px 0 40px rgba(44,36,32,.2);
+        transform: translateX(105%);
+        transition: transform .35s cubic-bezier(.3, .9, .3, 1);
+        display: flex; flex-direction: column;
+      }
+      .drawer.open { transform: none; }
+      .drawer-head {
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 18px 20px; border-bottom: 2px solid var(--tan);
+      }
+      .drawer-head h2 { font-family: 'Alfa Slab One', serif; font-size: 20px; color: var(--red); }
+      .x { background: none; border: none; font-size: 18px; cursor: pointer; color: var(--ink); }
+      .drawer-empty { padding: 28px 20px; color: #6a5f57; }
+      .drawer-list { list-style: none; margin: 0; padding: 8px 20px; overflow-y: auto; flex: 1; }
+      .drawer-list li {
+        display: flex; justify-content: space-between; align-items: center; gap: 12px;
+        padding: 14px 0; border-bottom: 1px dashed var(--tan);
+      }
+      .line-info { display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
+      .line-price { font-weight: 700; color: var(--red-deep); }
+      .qty { display: flex; align-items: center; gap: 10px; }
+      .qty button {
+        width: 30px; height: 30px; border-radius: 999px;
+        border: 2px solid var(--ink); background: var(--white);
+        font-size: 16px; font-weight: 700; cursor: pointer; line-height: 1;
+      }
+      .qty button:hover { background: var(--red-soft); }
+      .drawer-foot { padding: 16px 20px 22px; border-top: 2px solid var(--tan); background: #fffdf8; }
+ 
+      @media (max-width: 720px) {
+        .topnav { display: none; }
+        .summary { position: static; }
+      }
+    `}</style>
+  );
+}
+ 
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
